@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # hassfest and the HACS action change upstream; catch new rules within a day
+  schedule:
+    - cron: "0 0 * * *"
 
 permissions:
   contents: read
