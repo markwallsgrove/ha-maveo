@@ -110,6 +110,16 @@ async def test_stick_flooding_status_replies_is_unavailable(
     assert _state(hass, "cover", f"{DEVICE_ID}_cover").state == "unavailable"
 
 
+@pytest.mark.parametrize(("chatter", "firmware"), [(1, "1.2.0"), (20, "unknown")])
+async def test_read_skips_packets_that_are_not_its_reply(
+    hass: HomeAssistant, cloud: FakeMaveoApi, stick: FakeStick, chatter: int, firmware: str
+) -> None:
+    stick.chatter["AtoS_v"] = [{"StoA_sensor": 0, "command": 8, "error": 0, "state": 9}] * chatter
+    await add_entry_via_flow(hass)
+    assert _state(hass, "sensor", f"{DEVICE_ID}_firmware").state == firmware
+    assert _state(hass, "sensor", f"{DEVICE_ID}_ttc").state == "5"
+
+
 async def test_stick_without_location_is_not_asked_for_weather(
     hass: HomeAssistant, cloud: FakeMaveoApi, stick: FakeStick
 ) -> None:
@@ -276,6 +286,7 @@ async def test_bluefi_stick_with_indoor_sensor(hass: HomeAssistant, cloud: FakeM
     assert status.attributes["serial"] == "HT0001"
     assert "software_rev" not in status.attributes
     assert _state(hass, "cover", f"{DEVICE_ID}_cover").state == "closed"
+    assert _state(hass, "sensor", f"{DEVICE_ID}_weather_temperature").state == "12.34"
 
 
 async def test_bluefi_stick_type(hass: HomeAssistant, stick: FakeStick, entry_all_enabled: ConfigEntry) -> None:

@@ -127,7 +127,7 @@ STICK_REPLIES: dict[str, dict[str, Any]] = {
     "AtoS_ttc_r": {"StoA_ttc_r": 5},
     "AtoS_buzzer_r": {"StoA_buzzer_r": 0},
     "AtoS_gps_req": {"StoA_gps": 0, "lat": 51.5, "lng": -0.12},
-    "AtoS_wifi_ap": {"ssid": "home", "ip": "192.168.0.50", "mac": "aa:bb", "rssi": -61},
+    "AtoS_wifi_ap": {"StoA_wifi_ap": 0, "ssid": "home", "ip": "192.168.0.50", "mac": "aa:bb", "rssi": -61, "error": 0},
     "AtoS_req_ime_learn": {"StoA_ime_learn": 0, "open": 1, "close": 0},
     "AtoS_sensor": {"StoA_sensor": 0, "command": 0, "error": 2},
     "AtoS_weather": {"StoA_weather": 0, "temperature": 1234, "humidity": 5600},
@@ -155,7 +155,8 @@ class FakeStick:
     """Garage sticks reachable over MQTT-over-WebSocket.
 
     `replies` maps a command key to the stick's answer. `bluefi` sends
-    `dump` before the door status, as a BlueFi stick does. `ht_sensor`
+    `dump` before the door status, as a BlueFi stick does. `chatter` maps a
+    command key to unrelated packets sent before its reply. `ht_sensor`
     answers the indoor sensor commands as a paired sensor. `reachable=False`
     makes the WebSocket handshake fail, as when AWS IoT is unreachable.
     A door command makes the door report moving for `travel_reads` status
@@ -170,6 +171,7 @@ class FakeStick:
         self.connack_code = 0
         self.bluefi = False
         self.dump: list[dict[str, Any]] = [{"StoA_l_r": 1}, {"StoA_buzzer_r": 0}]
+        self.chatter: dict[str, list[dict[str, Any]]] = {}
         self.ht_sensor: dict[str, Any] | None = None
         self.travel_reads = 2
         self.motion: list[int] = []
@@ -227,10 +229,10 @@ class FakeStick:
             if command.get("command") == 0:
                 return [{"StoA_sensor": 0, "command": 0, "error": 0}]
             if command.get("command") == 8:
-                return [self.ht_sensor, {"state": 9}]
+                return [self.ht_sensor, {"StoA_sensor": 0, "command": 8, "error": 0, "state": 9}]
         for key, reply in self.replies.items():
             if key in command:
-                return [reply]
+                return [*self.chatter.get(key, []), reply]
         return []
 
 

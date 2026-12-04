@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum, auto
 import logging
@@ -44,8 +45,9 @@ _LOGGER = logging.getLogger(__name__)
 _POLL = timedelta(seconds=DEVICE_POLL_INTERVAL)
 _FAST_POLL = timedelta(seconds=FAST_POLL_INTERVAL)
 _REPLY_TIMEOUT = 3.0
-# The most packets a BlueFi sends in reply to STATUS before StoA_s
-_STATUS_PACKETS = 15
+_COMMAND_REPLY_TIMEOUT = 1.0
+# The most packets read while waiting for one reply; a BlueFi sends its state dump before StoA_s
+_MAX_PACKETS = 15
 
 _DOOR_COMMANDS = {
     Direction.OPEN: Command.GARAGE_OPEN,
@@ -100,23 +102,32 @@ def _hundredths(value: object) -> float | None:
 type _Parser = Callable[[Mapping[str, Any]], dict[str, Any]]
 
 
-def _value(key: str, response_key: str) -> _Parser:
-    """Parse a reply that carries one value under `response_key`."""
+@dataclass(frozen=True)
+class _Read:
+    """A read command, the key that marks its reply, and the reply's parser."""
+
+    command: Mapping[str, int]
+    reply_key: str
+    parse: _Parser
+
+
+def _value(command: Mapping[str, int], reply_key: str, key: str) -> _Read:
+    """A read whose reply carries one value under `reply_key`."""
 
     def parse(reply: Mapping[str, Any]) -> dict[str, Any]:
-        return {key: reply[response_key]} if response_key in reply else {}
+        return {key: reply[reply_key]}
 
-    return parse
+    return _Read(command, reply_key, parse)
 
 
-def _flag(key: str, response_key: str) -> _Parser:
-    """Parse a reply that carries one on/off value under `response_key`."""
+def _flag(command: Mapping[str, int], reply_key: str, key: str) -> _Read:
+    """A read whose reply carries one on/off value under `reply_key`."""
 
     def parse(reply: Mapping[str, Any]) -> dict[str, Any]:
-        value = reply.get(response_key)
+        value = reply[reply_key]
         return {} if value is None else {key: bool(value)}
 
-    return parse
+    return _Read(command, reply_key, parse)
 
 
 def _gps(reply: Mapping[str, Any]) -> dict[str, Any]:
@@ -139,8 +150,6 @@ def _wifi(reply: Mapping[str, Any]) -> dict[str, Any]:
 
 def _ime(reply: Mapping[str, Any]) -> dict[str, Any]:
     """Parse whether the open and close travel have been learned."""
-    if "StoA_ime_learn" not in reply:
-        return {}
     return {"ime_open": bool(reply.get("open")), "ime_close": bool(reply.get("close"))}
 
 
@@ -171,23 +180,33 @@ def _weather(reply: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-_READ_COMMANDS: list[tuple[Mapping[str, int], _Parser]] = [
-    (Command.VERSION, _value("firmware", "StoA_v")),
-    (Command.LIGHT_READ, _flag("light_on", "StoA_l_r")),
-    (Command.SERIAL, _value("serial", "StoA_serial")),
-    (Command.NAME_READ, _value("device_name", "StoA_name_r")),
-    (Command.TTC_READ, _value("ttc_minutes", "StoA_ttc_r")),
-    (Command.BUZZER_READ, _flag("buzzer_on", "StoA_buzzer_r")),
-    (Command.GPS_READ, _gps),
-    (Command.WIFI_READ, _wifi),
-    (Command.IME_LEARN_READ, _ime),
+_READS = [
+    _value(Command.VERSION, "StoA_v", "firmware"),
+    _flag(Command.LIGHT_READ, "StoA_l_r", "light_on"),
+    _value(Command.SERIAL, "StoA_serial", "serial"),
+    _value(Command.NAME_READ, "StoA_name_r", "device_name"),
+    _value(Command.TTC_READ, "StoA_ttc_r", "ttc_minutes"),
+    _flag(Command.BUZZER_READ, "StoA_buzzer_r", "buzzer_on"),
+    _Read(Command.GPS_READ, "StoA_gps", _gps),
+    _Read(Command.WIFI_READ, "StoA_wifi_ap", _wifi),
+    _Read(Command.IME_LEARN_READ, "StoA_ime_learn", _ime),
 ]
 
 
-async def _ask(iot: MaveoIoTClient, command: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    """Send a command and return the JSON reply; None when none arrives."""
+async def _ask(iot: MaveoIoTClient, command: Mapping[str, Any], reply_key: str) -> Mapping[str, Any] | None:
+    """Send a command and return its reply, the first packet with `reply_key`.
+
+    Other packets, such as the indoor sensor's trailing state packet or a late
+    reply to an earlier command, are skipped. None when no reply arrives.
+    """
     await iot.send(command)
-    return _json(await iot.receive())
+    for _ in range(_MAX_PACKETS):
+        reply = _json(await iot.receive())
+        if reply is None:
+            return None
+        if reply_key in reply:
+            return reply
+    return None
 
 
 def _json(packet: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
@@ -206,7 +225,7 @@ async def _read_status(iot: MaveoIoTClient) -> dict[str, Any]:
     """
     await iot.send(Command.STATUS)
     is_bluefi = False
-    for _ in range(_STATUS_PACKETS):
+    for _ in range(_MAX_PACKETS):
         reply = _json(await iot.receive())
         if reply is None:
             break
@@ -218,19 +237,16 @@ async def _read_status(iot: MaveoIoTClient) -> dict[str, Any]:
 
 async def _read_indoor_sensor(iot: MaveoIoTClient) -> dict[str, Any]:
     """Read whether the indoor sensor is paired, and its readings when it is."""
-    reply = await _ask(iot, Command.SENSOR_PRESENCE)
+    reply = await _ask(iot, Command.SENSOR_PRESENCE, "StoA_sensor")
     if reply is None:
         return {}
     paired = reply.get("StoA_sensor") == 0 and reply.get("command") == 0 and reply.get("error") == 0
     if not paired:
         return {"ht_sensor_paired": False}
-    # SENSOR_FULL sends the readings, then {"state": 9}
-    await iot.send(Command.SENSOR_FULL)
-    for _ in range(2):
-        reading = _json(await iot.receive())
-        if reading is not None and "temperature_val" in reading:
-            return {"ht_sensor_paired": True, **_indoor_reading(reading)}
-    return {"ht_sensor_paired": True}
+    reading = await _ask(iot, Command.SENSOR_FULL, "temperature_val")
+    if reading is None:
+        return {"ht_sensor_paired": True}
+    return {"ht_sensor_paired": True, **_indoor_reading(reading)}
 
 
 class Reachability(Enum):
@@ -413,14 +429,14 @@ class MaveoDeviceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             updates = await _read_status(iot)
             if position_only or updates["door_position"] is None:
                 return updates
-            for command, parse in _READ_COMMANDS:
-                if (reply := await _ask(iot, command)) is not None:
-                    updates |= parse(reply)
+            for read in _READS:
+                if (reply := await _ask(iot, read.command, read.reply_key)) is not None:
+                    updates |= read.parse(reply)
             updates |= await _read_indoor_sensor(iot)
             # Outdoor weather is only known for a stick with a location
             if updates.get("has_gps"):
                 weather = {"AtoS_weather": 0, "lat": updates["gps_lat"], "lng": updates["gps_lng"]}
-                if (reply := await _ask(iot, weather)) is not None:
+                if (reply := await _ask(iot, weather, "StoA_weather")) is not None:
                     updates |= _weather(reply)
         return updates
 
@@ -448,7 +464,7 @@ class MaveoDeviceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._session.auth,
                 self._session.config,
                 self.device_id,
-                reply_timeout=1.0,
+                reply_timeout=_COMMAND_REPLY_TIMEOUT,
             ) as iot:
                 await iot.subscribe()
                 await iot.send(command)

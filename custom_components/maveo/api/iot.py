@@ -281,6 +281,7 @@ def _parse_mqtt_packet(data: bytes) -> dict[str, Any]:
     return result
 
 
+_CONNECT_TIMEOUT = 15
 _HANDSHAKE_TIMEOUT = 10
 
 # ---------------------------------------------------------------------------
@@ -343,11 +344,10 @@ class MaveoIoTClient:
             session_token=self._auth.session_token,
         )
         try:
-            async with asyncio.timeout(15):
+            async with asyncio.timeout(_CONNECT_TIMEOUT):
                 self._ws = await self._session.ws_connect(self._config.iot_url, protocols=("mqtt",), headers=headers)
             await self._ws.send_bytes(_mqtt_connect_packet(self._device_id))
-            async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
-                pkt = await self._recv_packet()
+            pkt = await self._recv_packet(_HANDSHAKE_TIMEOUT)
         except (aiohttp.ClientError, TimeoutError, ConnectionError) as err:
             await self.close()
             raise CloudError(f"MQTT connect failed ({type(err).__name__})") from err
@@ -360,8 +360,7 @@ class MaveoIoTClient:
         """Subscribe to a topic (default {device_id}/rsp) and return the SUBACK."""
         topic = topic or self._rsp_topic
         await self._connection().send_bytes(_mqtt_subscribe_packet(topic, 1))
-        async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
-            return await self._recv_packet()
+        return await self._recv_packet(_HANDSHAKE_TIMEOUT)
 
     async def send(self, command: Mapping[str, Any]) -> None:
         """Publish a command to {device_id}/cmd."""
@@ -371,8 +370,7 @@ class MaveoIoTClient:
     async def receive(self) -> dict[str, Any] | None:
         """Wait for an MQTT packet. Returns None on timeout or close."""
         try:
-            async with asyncio.timeout(self._reply_timeout):
-                return await self._recv_packet()
+            return await self._recv_packet(self._reply_timeout)
         except TimeoutError, ConnectionError:
             return None
 
@@ -381,8 +379,9 @@ class MaveoIoTClient:
             raise ConnectionError("Not connected")
         return self._ws
 
-    async def _recv_packet(self) -> dict[str, Any]:
-        msg = await self._connection().receive()
+    async def _recv_packet(self, frame_timeout: float) -> dict[str, Any]:
+        """Read one MQTT packet, waiting up to `frame_timeout` seconds for each WebSocket frame."""
+        msg = await self._connection().receive(timeout=frame_timeout)
         if msg.type is not aiohttp.WSMsgType.BINARY:
             raise ConnectionError(f"Expected a binary MQTT frame, got {msg.type.name}")
         data: bytes = msg.data
